@@ -92,6 +92,8 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 	switch strings.ToLower(strings.TrimSpace(cfg.Routing.Strategy)) {
 	case "weighted-round-robin", "weightedroundrobin", "wrr":
 		state.strategy = "weighted-round-robin"
+	case "quota-headroom":
+		state.strategy = "quota-headroom"
 	case "fill-first", "fillfirst", "ff":
 		state.strategy = "fill-first"
 	}
@@ -126,12 +128,13 @@ func newRoutingSelector(state routingRuntimeState) coreauth.Selector {
 func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth.Selector) coreauth.Selector {
 	var selector coreauth.Selector
 	switch state.strategy {
-	case "weighted-round-robin":
-		if existingWeighted := coreauth.UnwrapWeightedRoundRobinSelector(existing); existingWeighted != nil {
-			selector = existingWeighted
-		} else {
-			selector = &coreauth.WeightedRoundRobinSelector{}
+	case "weighted-round-robin", "quota-headroom":
+		weighted := coreauth.UnwrapWeightedRoundRobinSelector(existing)
+		if weighted == nil {
+			weighted = &coreauth.WeightedRoundRobinSelector{}
 		}
+		weighted.PreferQuotaHeadroom.Store(state.strategy == "quota-headroom")
+		selector = weighted
 	case "fill-first":
 		selector = &coreauth.FillFirstSelector{}
 	default:

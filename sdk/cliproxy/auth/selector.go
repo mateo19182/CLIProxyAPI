@@ -51,6 +51,8 @@ type WeightedRoundRobinSelector struct {
 	// across transient retry exclusions and cooldowns.
 	largeStates map[string]*weightedPoolState
 	largeOrder  []string
+	// PreferQuotaHeadroom narrows unbound Claude picks to the accounts with the most quota left.
+	PreferQuotaHeadroom atomic.Bool
 }
 
 // UnwrapWeightedRoundRobinSelector extracts the underlying *WeightedRoundRobinSelector
