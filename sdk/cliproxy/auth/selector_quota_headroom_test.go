@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -9,70 +10,70 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-func claudeAuthWithUsage(id, fiveHour, sevenDay string, fiveHourReset time.Time) *Auth {
+func claudeAuthWithUsage(id, fiveHour, weekly string, weeklyReset time.Time) *Auth {
 	return &Auth{ID: id, Provider: "claude", Quota: QuotaState{Signals: map[string]string{
 		"Anthropic-Ratelimit-Unified-5h-Utilization": fiveHour,
-		"Anthropic-Ratelimit-Unified-5h-Reset":       strconv.FormatInt(fiveHourReset.Unix(), 10),
-		"Anthropic-Ratelimit-Unified-7d-Utilization": sevenDay,
+		"Anthropic-Ratelimit-Unified-5h-Reset":       strconv.FormatInt(weeklyReset.Add(-time.Hour).Unix(), 10),
+		"Anthropic-Ratelimit-Unified-7d-Utilization": weekly,
+		"Anthropic-Ratelimit-Unified-7d-Reset":       strconv.FormatInt(weeklyReset.Unix(), 10),
 	}}}
 }
 
 func TestMostClaudeQuotaHeadroom(t *testing.T) {
 	now := time.Now()
-	later := now.Add(time.Hour)
-	ids := func(auths []*Auth) []string {
-		out := make([]string, 0, len(auths))
-		for _, auth := range auths {
-			out = append(out, auth.ID)
-		}
-		return out
-	}
+	days := func(n float64) time.Time { return now.Add(time.Duration(n * 24 * float64(time.Hour))) }
 	tests := []struct {
 		name  string
 		auths []*Auth
 		want  []string
 	}{
-		{"lowest 5h wins", []*Auth{
-			claudeAuthWithUsage("a", "0.4", "0.1", later),
-			claudeAuthWithUsage("b", "0.1", "0.9", later),
+		{"weekly quota about to reset wins", []*Auth{
+			claudeAuthWithUsage("soon", "0.03", "0.27", days(1.6)),
+			claudeAuthWithUsage("fresh", "0.01", "0.00", days(7)),
+		}, []string{"soon"}},
+		{"less weekly used wins at equal reset", []*Auth{
+			claudeAuthWithUsage("a", "0.01", "0.50", days(3)),
+			claudeAuthWithUsage("b", "0.01", "0.20", days(3)),
 		}, []string{"b"}},
-		{"5h tie falls back to 7d", []*Auth{
-			claudeAuthWithUsage("a", "0.1", "0.5", later),
-			claudeAuthWithUsage("b", "0.1", "0.2", later),
-		}, []string{"b"}},
-		{"full tie keeps all", []*Auth{
-			claudeAuthWithUsage("a", "0.1", "0.2", later),
-			claudeAuthWithUsage("b", "0.1", "0.2", later),
+		{"close paces share", []*Auth{
+			claudeAuthWithUsage("a", "0.01", "0.10", days(5)),
+			claudeAuthWithUsage("b", "0.01", "0.00", days(7)),
 		}, []string{"a", "b"}},
-		{"reset window counts as unused", []*Auth{
-			claudeAuthWithUsage("a", "0.9", "0.1", now.Add(-time.Minute)),
-			claudeAuthWithUsage("b", "0.1", "0.1", later),
+		{"5h cap skips account", []*Auth{
+			claudeAuthWithUsage("hot", "0.85", "0.10", days(1)),
+			claudeAuthWithUsage("cool", "0.10", "0.10", days(6)),
+		}, []string{"cool"}},
+		{"all at 5h cap keeps ranking", []*Auth{
+			claudeAuthWithUsage("a", "0.90", "0.10", days(1)),
+			claudeAuthWithUsage("b", "0.95", "0.10", days(6)),
 		}, []string{"a"}},
-		{"unobserved counts as unused", []*Auth{
-			claudeAuthWithUsage("a", "0.1", "0.1", later),
+		{"unobserved counts as a fresh week", []*Auth{
+			claudeAuthWithUsage("a", "0.01", "0.50", days(6)),
 			{ID: "b", Provider: "claude"},
 		}, []string{"b"}},
+		{"weekly past reset counts as fresh", []*Auth{
+			claudeAuthWithUsage("a", "0.01", "0.95", days(-0.1)),
+			claudeAuthWithUsage("b", "0.01", "0.50", days(6)),
+		}, []string{"a"}},
 		{"non-claude pool untouched", []*Auth{
-			claudeAuthWithUsage("a", "0.9", "0.1", later),
+			claudeAuthWithUsage("a", "0.90", "0.90", days(6)),
 			{ID: "b", Provider: "codex"},
 		}, []string{"a", "b"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ids(mostClaudeQuotaHeadroom(tt.auths, now))
-			if len(got) != len(tt.want) {
-				t.Fatalf("got %v, want %v", got, tt.want)
+			var got []string
+			for _, auth := range mostClaudeQuotaHeadroom(tt.auths, now) {
+				got = append(got, auth.ID)
 			}
-			for i := range got {
-				if got[i] != tt.want[i] {
-					t.Fatalf("got %v, want %v", got, tt.want)
-				}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestQuotaHeadroomNewSessionsPickEmptiestAndBoundSessionsStay(t *testing.T) {
+func TestQuotaHeadroomNewSessionsPickBestPaceAndBoundSessionsStay(t *testing.T) {
 	t.Parallel()
 
 	weighted := &WeightedRoundRobinSelector{}
@@ -80,9 +81,9 @@ func TestQuotaHeadroomNewSessionsPickEmptiestAndBoundSessionsStay(t *testing.T) 
 	selector := NewSessionAffinitySelector(weighted)
 	defer selector.Stop()
 
-	later := time.Now().Add(time.Hour)
-	authA := claudeAuthWithUsage("auth-a", "0.5", "0.1", later)
-	authB := claudeAuthWithUsage("auth-b", "0.2", "0.1", later)
+	now := time.Now()
+	authA := claudeAuthWithUsage("auth-a", "0.1", "0.5", now.Add(6*24*time.Hour))
+	authB := claudeAuthWithUsage("auth-b", "0.1", "0.3", now.Add(24*time.Hour))
 	auths := []*Auth{authA, authB}
 	session := func(id string) cliproxyexecutor.Options {
 		return cliproxyexecutor.Options{OriginalRequest: []byte(`{"metadata":{"user_id":"user_xxx_account__session_` + id + `"}}`)}

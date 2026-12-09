@@ -7,10 +7,17 @@ import (
 	"time"
 )
 
-type claudeQuotaUsage struct{ fiveHour, sevenDay float64 }
+const (
+	// claudeFiveHourCap keeps new sessions off accounts close to their 5h limit unless all are.
+	claudeFiveHourCap = 0.8
+	// claudeWeeklyPaceBand lets accounts within this much of the best weekly pace share sessions.
+	claudeWeeklyPaceBand = 0.05
+	claudeWeeklyWindow   = 7 * 24 * time.Hour
+)
 
-// mostClaudeQuotaHeadroom keeps the Claude auths with the lowest 5h utilization, then the lowest
-// 7d utilization; weighted rotation then spreads ties. Mixed or non-Claude pools pass through.
+// mostClaudeQuotaHeadroom keeps the Claude auths with the most weekly quota left per day until
+// their weekly reset, so quota about to expire is used first; weighted rotation spreads the band.
+// Accounts at the 5h cap are skipped unless all are. Mixed or non-Claude pools pass through.
 func mostClaudeQuotaHeadroom(auths []*Auth, now time.Time) []*Auth {
 	if len(auths) < 2 {
 		return auths
@@ -20,34 +27,54 @@ func mostClaudeQuotaHeadroom(auths []*Auth, now time.Time) []*Auth {
 			return auths
 		}
 	}
-	best := make([]*Auth, 0, len(auths))
-	var bestUsage claudeQuotaUsage
+	pool := make([]*Auth, 0, len(auths))
 	for _, auth := range auths {
-		usage := claudeQuotaUsage{
-			fiveHour: claudeWindowUtilization(auth.Quota.Signals, "5h", now),
-			sevenDay: claudeWindowUtilization(auth.Quota.Signals, "7d", now),
-		}
-		switch {
-		case len(best) == 0 || usage.fiveHour < bestUsage.fiveHour ||
-			(usage.fiveHour == bestUsage.fiveHour && usage.sevenDay < bestUsage.sevenDay):
-			best = append(best[:0], auth)
-			bestUsage = usage
-		case usage == bestUsage:
-			best = append(best, auth)
+		if used, _ := claudeWindowUsage(auth.Quota.Signals, "5h", now); used < claudeFiveHourCap {
+			pool = append(pool, auth)
 		}
 	}
-	return best
+	if len(pool) == 0 {
+		pool = auths
+	}
+	paces := make([]float64, len(pool))
+	best := math.Inf(-1)
+	for i, auth := range pool {
+		paces[i] = claudeWeeklyPace(auth.Quota.Signals, now)
+		best = math.Max(best, paces[i])
+	}
+	out := make([]*Auth, 0, len(pool))
+	for i, auth := range pool {
+		if paces[i] >= best-claudeWeeklyPaceBand {
+			out = append(out, auth)
+		}
+	}
+	return out
 }
 
-// claudeWindowUtilization treats an unobserved window, or one past its reset, as unused.
-func claudeWindowUtilization(signals map[string]string, window string, now time.Time) float64 {
+// claudeWeeklyPace is the weekly quota fraction left per day until the weekly reset.
+func claudeWeeklyPace(signals map[string]string, now time.Time) float64 {
+	used, reset := claudeWindowUsage(signals, "7d", now)
+	left := reset.Sub(now)
+	if reset.IsZero() {
+		left = claudeWeeklyWindow
+	}
+	days := math.Max(left.Hours(), 1) / 24
+	return math.Max(1-used, 0) / days
+}
+
+// claudeWindowUsage returns utilization and reset time; an unobserved window, or one past its
+// reset, counts as unused with an unknown reset.
+func claudeWindowUsage(signals map[string]string, window string, now time.Time) (float64, time.Time) {
 	prefix := "Anthropic-Ratelimit-Unified-" + window + "-"
-	if reset, errReset := strconv.ParseInt(strings.TrimSpace(signals[prefix+"Reset"]), 10, 64); errReset == nil && now.Unix() >= reset {
-		return 0
+	var reset time.Time
+	if unix, errReset := strconv.ParseInt(strings.TrimSpace(signals[prefix+"Reset"]), 10, 64); errReset == nil {
+		if reset = time.Unix(unix, 0); !now.Before(reset) {
+			return 0, time.Time{}
+		}
 	}
-	utilization, errParse := strconv.ParseFloat(strings.TrimSpace(signals[prefix+"Utilization"]), 64)
-	if errParse != nil || math.IsNaN(utilization) || math.IsInf(utilization, 0) {
-		return 0
+	used, errParse := strconv.ParseFloat(strings.TrimSpace(signals[prefix+"Utilization"]), 64)
+	if errParse != nil || math.IsNaN(used) || math.IsInf(used, 0) {
+		return 0, reset
 	}
-	return utilization
+	return used, reset
 }
