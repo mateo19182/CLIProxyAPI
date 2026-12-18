@@ -1409,11 +1409,21 @@ func schedulerAuthCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
 			ID:         auth.ID,
 			Provider:   strings.ToLower(strings.TrimSpace(auth.Provider)),
 			Priority:   authPriority(auth),
-			Status:     string(auth.Status),
+			Status:     string(schedulerCandidateStatus(auth)),
 			Attributes: schedulerSafeAttributes(auth.Attributes),
 		})
 	}
 	return out
+}
+
+// schedulerCandidateStatus reports candidates as active rather than error: they already passed
+// the availability check for the requested model, and a failure on another model leaves Status
+// at error until that model recovers, which would make a plugin drop the credential entirely.
+func schedulerCandidateStatus(auth *Auth) Status {
+	if auth.Status == StatusError {
+		return StatusActive
+	}
+	return auth.Status
 }
 
 func schedulerProviders(provider string, providers []string) []string {
