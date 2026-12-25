@@ -2983,6 +2983,22 @@ func recordPassthroughMCPTools(recordRename func(original, renamed string), forw
 	}
 }
 
+// restoreUnprefixed maps a call that dropped the "mcp__<server>__" part of its alias back to its
+// tool, when exactly one alias of this request ends that way.
+func (resolver claudeMCPAliasResolver) restoreUnprefixed(name string) (string, bool) {
+	original := ""
+	for _, entry := range resolver.aliases {
+		if name != entry.parts.toolID+"_"+entry.parts.semantic {
+			continue
+		}
+		if original != "" {
+			return "", false
+		}
+		original = entry.original
+	}
+	return original, original != ""
+}
+
 func (resolver claudeMCPAliasResolver) resolve(name string) (string, bool, error) {
 	if original, ok := resolver.exact[name]; ok {
 		if original == name {
@@ -2993,6 +3009,10 @@ func (resolver claudeMCPAliasResolver) resolve(name string) (string, bool, error
 	}
 
 	server := claudeMCPAliasServer(name)
+	if server == "" {
+		original, ok := resolver.restoreUnprefixed(name)
+		return original, ok, nil
+	}
 	if _, known := resolver.servers[server]; !known {
 		return "", false, nil
 	}
